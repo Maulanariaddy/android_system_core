@@ -889,6 +889,20 @@ static int __mount(const std::string& source, const std::string& target, const F
         fs_mgr_set_blk_ro(source);
     }
 #endif
+    if ((ret == 0) && !entry.ensure_path_accessible.empty()) {
+        for (const auto& path : entry.ensure_path_accessible) {
+            if (access(std::string(target + "/"s + path).c_str(), F_OK) != 0) {
+                PERROR << "Path " << path << " is inaccessible in mount source " << source;
+                if (umount(target.c_str()) == 0) {
+                    ret = -1;
+                } else {
+                    PERROR << "Failed to unmount " << target
+                           << " due to specified path inaccessible";
+                }
+                break;
+            }
+        }
+    }
     if (ret == 0) {
         android::base::SetProperty("ro.boottime.init.mount." + Basename(target),
                                    std::to_string(t.duration().count()));
@@ -968,11 +982,6 @@ static bool mount_with_alternatives(Fstab& fstab, int start_idx, bool interrupte
         if ((i != start_idx) && fstab[i].fs_mgr_flags.logical &&
             fstab[start_idx].fs_mgr_flags.logical &&
             (fstab[i].logical_partition_name == fstab[start_idx].logical_partition_name)) {
-            fstab[i].blk_device = fstab[start_idx].blk_device;
-        }
-
-        if ((i != start_idx) &&
-            android::base::StartsWith(fstab[i].blk_device, "/dev/block/loop")) {
             fstab[i].blk_device = fstab[start_idx].blk_device;
         }
 
@@ -1129,60 +1138,6 @@ static bool call_vdc(const std::vector<std::string>& args, int* ret) {
     if (ret != nullptr) {
         *ret = WEXITSTATUS(*ret);
     }
-    return true;
-}
-
-bool fs_mgr_update_partition_image(FstabEntry* entry) {
-    if (!android::base::EndsWithIgnoreCase(entry->blk_device, ".img")) return true;
-
-    bool ro = entry->flags & MS_RDONLY;
-
-    unique_fd image_fd(TEMP_FAILURE_RETRY(open(entry->blk_device.c_str(), (ro ? O_RDONLY : O_RDWR) | O_CLOEXEC, (ro ? 0400 : 0600))));
-    if (image_fd.get() == -1) {
-        PERROR << "Cannot open image path: " << entry->blk_device;
-        return false;
-    }
-
-    LoopControl loop_control;
-    std::string loop_device;
-    if (!loop_control.Attach(image_fd.get(), 5s, &loop_device)) {
-        return false;
-    }
-
-    unique_fd loop_fd(TEMP_FAILURE_RETRY(open(loop_device.c_str(), O_RDWR | O_CLOEXEC)));
-    if (loop_fd.get() == -1) {
-        PERROR << "Cannot open " << loop_device;
-        return false;
-    }
-
-    unsigned int flags = 0;
-    if (ro) flags |= LO_FLAGS_READ_ONLY;
-    if (!LoopControl::SetStatusFlags(loop_fd.get(), flags)) {
-        PERROR << "Failed set loop flags for " << loop_device;
-        return false;
-    }
-
-    LoopControl::EnableDirectIo(loop_fd.get());
-
-    entry->blk_device = loop_device;
-
-    return true;
-}
-
-bool fs_mgr_detach_partition_image(FstabEntry* entry) {
-    if (!android::base::StartsWith(entry->blk_device, "/dev/block/loop")) return true;
-
-    unique_fd loop_fd(TEMP_FAILURE_RETRY(open(entry->blk_device.c_str(), O_RDWR | O_CLOEXEC)));
-    if (loop_fd.get() == -1) {
-        PERROR << "Cannot open " << entry->blk_device;
-        return false;
-    }
-
-    if (ioctl(loop_fd.get(), LOOP_CLR_FD, 0)) {
-        PLOG(ERROR) << "Failed LOOP_CLR_FD for '" << entry->blk_device << "'";
-        return false;
-    }
-
     return true;
 }
 
@@ -1596,8 +1551,6 @@ int fs_mgr_mount_all(Fstab* fstab, int mount_mode) {
             }
         }
 
-        fs_mgr_update_partition_image(&current_entry);
-
         if (current_entry.fs_mgr_flags.logical) {
             if (!fs_mgr_update_logical_partition(&current_entry)) {
                 LERROR << "Could not set up logical partition, skipping!";
@@ -1782,7 +1735,6 @@ int fs_mgr_mount_all(Fstab* fstab, int mount_mode) {
             }
             continue;
         }
-        fs_mgr_detach_partition_image(&current_entry);
     }
     if (userdata_mounted) {
         Fstab mounted_fstab;
